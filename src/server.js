@@ -2,30 +2,70 @@ import app from "./app.js";
 import { env } from "./config/env.js";
 import { logger } from "./utils/logger.js";
 
-const server = app.listen(env.PORT, () => {
-  logger.info(
-    {
-      port: env.PORT,
-      environment: env.NODE_ENV,
-    },
-    "Job engine API server started",
-  );
-});
+import {
+  connectDatabase,
+  disconnectDatabase,
+} from "./config/database.js";
 
-// Graceful shutdown
-const shutdown = (signal) => {
-  logger.info({ signal }, "Shutdown signal received");
+let server;
 
-  server.close((error) => {
-    if (error) {
-      logger.error(error, "Error during server shutdown");
-      process.exit(1);
-    }
+async function startServer() {
+  try {
+    await connectDatabase();
 
-    logger.info("HTTP server closed");
-    process.exit(0);
-  });
-};
+    server = app.listen(env.PORT, () => {
+      logger.info(
+        {
+          port: env.PORT,
+          environment: env.NODE_ENV,
+        },
+        "Job engine API server started",
+      );
+    });
+  } catch (error) {
+    logger.fatal(
+      { error },
+      "Application startup failed",
+    );
 
-process.on("SIGTERM", () => shutdown("SIGTERM"));
-process.on("SIGINT", () => shutdown("SIGINT"));
+    process.exit(1);
+  }
+}
+
+async function shutdown(signal) {
+  logger.info({ signal }, "Shutdown initiated");
+
+  if (server) {
+    server.close(async (error) => {
+      if (error) {
+        logger.error(
+          { error },
+          "HTTP server shutdown failed",
+        );
+
+        process.exitCode = 1;
+      }
+
+      try {
+        await disconnectDatabase();
+      } catch (dbError) {
+        logger.error(
+          { error: dbError },
+          "Database shutdown failed",
+        );
+
+        process.exitCode = 1;
+      }
+
+      process.exit();
+    });
+  } else {
+    await disconnectDatabase();
+    process.exit();
+  }
+}
+
+process.once("SIGTERM", () => shutdown("SIGTERM"));
+process.once("SIGINT", () => shutdown("SIGINT"));
+
+startServer();

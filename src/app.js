@@ -2,7 +2,7 @@ import express from "express";
 import cors from "cors";
 import helmet from "helmet";
 import pinoHttp from "pino-http";
-
+import { prisma } from "./config/database.js";
 import { logger } from "./utils/logger.js";
 
 const app = express();
@@ -33,12 +33,35 @@ app.get("/", (req, res) => {
 });
 
 // Health check
-app.get("/health", (req, res) => {
-  res.status(200).json({
-    success: true,
-    status: "healthy",
-    timestamp: new Date().toISOString(),
-  });
+app.get("/health", async (req, res) => {
+  try {
+    await prisma.$queryRaw`SELECT 1`;
+
+    res.status(200).json({
+      success: true,
+      status: "healthy",
+      services: {
+        api: "healthy",
+        database: "healthy",
+      },
+      timestamp: new Date().toISOString(),
+    });
+  } catch (error) {
+    req.log.error(
+      { error },
+      "Database health check failed",
+    );
+
+    res.status(503).json({
+      success: false,
+      status: "unhealthy",
+      services: {
+        api: "healthy",
+        database: "unhealthy",
+      },
+      timestamp: new Date().toISOString(),
+    });
+  }
 });
 
 export default app;
