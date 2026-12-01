@@ -2,21 +2,22 @@ import express from "express";
 import cors from "cors";
 import helmet from "helmet";
 import pinoHttp from "pino-http";
-import { prisma } from "./config/database.js";
+
 import { logger } from "./utils/logger.js";
+import { prisma } from "./config/database.js";
+
+import jobRoutes from "./modules/jobs/job.routes.js";
+
+import { notFoundHandler } from "./middleware/not-found.middleware.js";
+import { errorHandler } from "./middleware/error.middleware.js";
 
 const app = express();
 
-// Security headers
 app.use(helmet());
-
-// Cross-origin configuration
 app.use(cors());
 
-// Request body parsing
 app.use(express.json({ limit: "1mb" }));
 
-// HTTP request logging
 app.use(
   pinoHttp({
     logger,
@@ -32,7 +33,7 @@ app.get("/", (req, res) => {
   });
 });
 
-// Health check
+// Database-aware health check
 app.get("/health", async (req, res) => {
   try {
     await prisma.$queryRaw`SELECT 1`;
@@ -47,10 +48,7 @@ app.get("/health", async (req, res) => {
       timestamp: new Date().toISOString(),
     });
   } catch (error) {
-    req.log.error(
-      { error },
-      "Database health check failed",
-    );
+    req.log.error({ error }, "Database health check failed");
 
     res.status(503).json({
       success: false,
@@ -59,9 +57,17 @@ app.get("/health", async (req, res) => {
         api: "healthy",
         database: "unhealthy",
       },
-      timestamp: new Date().toISOString(),
     });
   }
 });
+
+// Job management API
+app.use("/api/v1/jobs", jobRoutes);
+
+// 404 handler
+app.use(notFoundHandler);
+
+// Centralized error handler
+app.use(errorHandler);
 
 export default app;
