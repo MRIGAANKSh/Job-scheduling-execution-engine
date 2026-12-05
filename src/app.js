@@ -10,6 +10,8 @@ import jobRoutes from "./modules/jobs/job.routes.js";
 
 import { notFoundHandler } from "./middleware/not-found.middleware.js";
 import { errorHandler } from "./middleware/error.middleware.js";
+import { redisConnection } from "./config/redis.js";
+
 
 const app = express();
 
@@ -34,32 +36,40 @@ app.get("/", (req, res) => {
 });
 
 // Database-aware health check
+
 app.get("/health", async (req, res) => {
+  const services = {
+    api: "healthy",
+    database: "unhealthy",
+    redis: "unhealthy",
+  };
+
   try {
     await prisma.$queryRaw`SELECT 1`;
-
-    res.status(200).json({
-      success: true,
-      status: "healthy",
-      services: {
-        api: "healthy",
-        database: "healthy",
-      },
-      timestamp: new Date().toISOString(),
-    });
+    services.database = "healthy";
   } catch (error) {
     req.log.error({ error }, "Database health check failed");
-
-    res.status(503).json({
-      success: false,
-      status: "unhealthy",
-      services: {
-        api: "healthy",
-        database: "unhealthy",
-      },
-    });
   }
+
+  try {
+    await redisConnection.ping();
+    services.redis = "healthy";
+  } catch (error) {
+    req.log.error({ error }, "Redis health check failed");
+  }
+
+  const healthy = Object.values(services).every(
+    (status) => status === "healthy",
+  );
+
+  res.status(healthy ? 200 : 503).json({
+    success: healthy,
+    status: healthy ? "healthy" : "unhealthy",
+    services,
+    timestamp: new Date().toISOString(),
+  });
 });
+
 
 // Job management API
 app.use("/api/v1/jobs", jobRoutes);

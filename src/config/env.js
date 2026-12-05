@@ -1,3 +1,4 @@
+
 import dotenv from "dotenv";
 import { z } from "zod";
 
@@ -8,17 +9,19 @@ const envSchema = z.object({
     .enum(["development", "production", "test"])
     .default("development"),
 
-  PORT: z.coerce
-    .number()
-    .int()
-    .positive()
-    .default(5000),
+  PORT: z.coerce.number().int().positive().default(5000),
 
   LOG_LEVEL: z
     .enum(["fatal", "error", "warn", "info", "debug", "trace"])
     .default("info"),
 
   DATABASE_URL: z.string().url(),
+
+  REDIS_HOST: z.string().default("127.0.0.1"),
+
+  REDIS_PORT: z.coerce.number().int().positive().default(6379),
+
+  REDIS_PASSWORD: z.string().optional().default(""),
 });
 
 const parsedEnv = envSchema.safeParse(process.env);
@@ -26,7 +29,6 @@ const parsedEnv = envSchema.safeParse(process.env);
 if (!parsedEnv.success) {
   console.error("Invalid environment configuration:");
   console.error(parsedEnv.error.flatten().fieldErrors);
-
   process.exit(1);
 }
 
