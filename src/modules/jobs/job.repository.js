@@ -57,16 +57,17 @@ export const jobRepository = {
     });
   },
 
-  async cancelPendingJob(id) {
-    return prisma.job.updateMany({
-      where: {
-        id,
-        status: "PENDING",
+ async cancelPendingJob(id) {
+  return prisma.job.updateMany({
+    where: {
+      id,
+      status: {
+        in: ["PENDING", "QUEUED"],
       },
-
-      data: {
-        status: "CANCELLED",
-      },
-    });
-  },
+    },
+    data: {
+      status: "CANCELLED",
+    },
+  });
+},
 };

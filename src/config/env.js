@@ -21,6 +21,8 @@ const envSchema = z.object({
 
   REDIS_PORT: z.coerce.number().int().positive().default(6379),
 
+  WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(50).default(5),
+
   REDIS_PASSWORD: z.string().optional().default(""),
 });
 

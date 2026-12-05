@@ -4,6 +4,7 @@ import { AppError } from "../../utils/app-error.js";
 import { jobQueueService } from "../../queues/job.queue.service.js";
 import { prisma } from "../../config/database.js";
 
+
 export const jobService = {
   async createJob(data) {
     const job = await jobRepository.create({
@@ -83,22 +84,35 @@ export const jobService = {
   },
 
   async cancelJob(id) {
-    const result = await jobRepository.cancelPendingJob(id);
+  const result = await jobRepository.cancelPendingJob(id);
 
-    if (result.count === 0) {
-      const existingJob = await jobRepository.findById(id);
+  if (result.count === 0) {
+    const existingJob = await jobRepository.findById(id);
 
-      if (!existingJob) {
-        throw new AppError("Job not found", 404, "JOB_NOT_FOUND");
-      }
-
+    if (!existingJob) {
       throw new AppError(
-        `Cannot cancel job with status ${existingJob.status}`,
-        409,
-        "JOB_CANNOT_BE_CANCELLED",
+        "Job not found",
+        404,
+        "JOB_NOT_FOUND",
       );
     }
 
-    return { id, status: "CANCELLED" };
-  },
+    throw new AppError(
+      `Cannot cancel job with status ${existingJob.status}`,
+      409,
+      "JOB_CANNOT_BE_CANCELLED",
+    );
+  }
+
+  // If the job is waiting or delayed, remove it from BullMQ.
+  // If it has become active, the processor will see CANCELLED
+  // in PostgreSQL and skip execution.
+  const queueResult = await jobQueueService.cancel(id);
+
+  return {
+    id,
+    status: "CANCELLED",
+    queue: queueResult,
+  };
+},
 };

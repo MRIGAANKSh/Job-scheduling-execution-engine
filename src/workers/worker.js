@@ -6,10 +6,11 @@ import { redisConnection, disconnectRedis } from "../config/redis.js";
 import { logger } from "../utils/logger.js";
 import { JOB_QUEUE_NAME } from "../queues/job.queue.js";
 import { processJob } from "./job.processor.js";
+import { env } from "../config/env.js";
 
 const worker = new Worker(JOB_QUEUE_NAME, processJob, {
   connection: redisConnection,
-  concurrency: 5,
+  concurrency: env.WORKER_CONCURRENCY,
 });
 
 worker.on("ready", () => {
