@@ -1,9 +1,12 @@
+
 import { jobRepository } from "./job.repository.js";
 import { AppError } from "../../utils/app-error.js";
+import { jobQueueService } from "../../queues/job.queue.service.js";
+import { prisma } from "../../config/database.js";
 
 export const jobService = {
   async createJob(data) {
-    return jobRepository.create({
+    const job = await jobRepository.create({
       name: data.name,
       payload: data.payload,
       priority: data.priority,
@@ -11,17 +14,46 @@ export const jobService = {
       timeoutMs: data.timeoutMs,
       scheduledAt: data.scheduledAt,
     });
+
+    // Mark as queued before publishing so the worker can claim it.
+    await prisma.job.update({
+      where: { id: job.id },
+      data: { status: "QUEUED" },
+    });
+
+    try {
+      await jobQueueService.enqueue(job);
+
+      return {
+        ...job,
+        status: "QUEUED",
+      };
+    } catch (error) {
+      // Leave the job recoverable if Redis publishing fails.
+      await prisma.job.updateMany({
+        where: {
+          id: job.id,
+          status: "QUEUED",
+        },
+        data: {
+          status: "PENDING",
+          lastError: `Queue publishing failed: ${error.message}`,
+        },
+      });
+
+      throw new AppError(
+        "Job was saved but could not be added to the queue",
+        503,
+        "QUEUE_UNAVAILABLE",
+      );
+    }
   },
 
   async getJob(id) {
     const job = await jobRepository.findById(id);
 
     if (!job) {
-      throw new AppError(
-        "Job not found",
-        404,
-        "JOB_NOT_FOUND",
-      );
+      throw new AppError("Job not found", 404, "JOB_NOT_FOUND");
     }
 
     return job;
@@ -29,27 +61,16 @@ export const jobService = {
 
   async getJobs(query) {
     const { page, limit, status, name } = query;
-
     const skip = (page - 1) * limit;
-
-    const filters = {
-      status,
-      name,
-    };
+    const filters = { status, name };
 
     const [jobs, total] = await Promise.all([
-      jobRepository.findMany({
-        ...filters,
-        skip,
-        take: limit,
-      }),
-
+      jobRepository.findMany({ ...filters, skip, take: limit }),
       jobRepository.count(filters),
     ]);
 
     return {
       jobs,
-
       pagination: {
         page,
         limit,
@@ -68,11 +89,7 @@ export const jobService = {
       const existingJob = await jobRepository.findById(id);
 
       if (!existingJob) {
-        throw new AppError(
-          "Job not found",
-          404,
-          "JOB_NOT_FOUND",
-        );
+        throw new AppError("Job not found", 404, "JOB_NOT_FOUND");
       }
 
       throw new AppError(
@@ -82,9 +99,6 @@ export const jobService = {
       );
     }
 
-    return {
-      id,
-      status: "CANCELLED",
-    };
+    return { id, status: "CANCELLED" };
   },
 };
