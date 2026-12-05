@@ -7,6 +7,21 @@ export const jobRepository = {
     });
   },
 
+  findByIdempotencyKey(key) {
+  return prisma.job.findUnique({
+    where: {
+      idempotencyKey: key,
+    },
+    include: {
+      executions: {
+        orderBy: {
+          createdAt: "desc",
+        },
+      },
+    },
+  });
+},
+
   findById(id) {
     return prisma.job.findUnique({
       where: { id },

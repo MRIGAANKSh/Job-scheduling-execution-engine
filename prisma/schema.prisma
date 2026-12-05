@@ -25,21 +25,23 @@ enum ExecutionStatus {
 }
 
 model Job {
-  id          String         @id @default(uuid())
-  name        String
-  payload     Json
-  status      JobStatus      @default(PENDING)
-  priority    Int            @default(0)
-  attempts    Int            @default(0)
-  maxRetries  Int            @default(3)
-  timeoutMs   Int            @default(30000)
-  scheduledAt DateTime?
-  startedAt   DateTime?
-  completedAt DateTime?
-  lastError   String?
-  executions  JobExecution[]
-  createdAt   DateTime       @default(now())
-  updatedAt   DateTime       @updatedAt
+  id                     String         @id @default(uuid())
+  name                   String
+  payload                Json
+  status                 JobStatus      @default(PENDING)
+  priority               Int            @default(0)
+  attempts               Int            @default(0)
+  maxRetries             Int            @default(3)
+  timeoutMs              Int            @default(30000)
+  scheduledAt            DateTime?
+  startedAt              DateTime?
+  completedAt            DateTime?
+  lastError              String?
+  executions             JobExecution[]
+  createdAt              DateTime       @default(now())
+  updatedAt              DateTime       @updatedAt
+  idempotencyKey         String?        @unique
+  idempotencyRequestHash String?
 
   @@index([status, priority])
   @@index([scheduledAt])

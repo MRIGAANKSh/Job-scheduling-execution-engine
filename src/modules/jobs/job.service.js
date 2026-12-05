@@ -3,34 +3,140 @@ import { jobRepository } from "./job.repository.js";
 import { AppError } from "../../utils/app-error.js";
 import { jobQueueService } from "../../queues/job.queue.service.js";
 import { prisma } from "../../config/database.js";
-
+import { createRequestHash } from "../../utils/request-hash.js";
+import { idempotencyKeySchema } from "./job.validation.js";
 
 export const jobService = {
-  async createJob(data) {
-    const job = await jobRepository.create({
-      name: data.name,
-      payload: data.payload,
-      priority: data.priority,
-      maxRetries: data.maxRetries,
-      timeoutMs: data.timeoutMs,
-      scheduledAt: data.scheduledAt,
-    });
+  async createJob(data, rawIdempotencyKey) {
+    let idempotencyKey;
+    let requestHash;
 
-    // Mark as queued before publishing so the worker can claim it.
-    await prisma.job.update({
-      where: { id: job.id },
-      data: { status: "QUEUED" },
-    });
+    if (rawIdempotencyKey !== undefined) {
+      const parsedKey = idempotencyKeySchema.safeParse(
+        rawIdempotencyKey,
+      );
+
+      if (!parsedKey.success) {
+        throw new AppError(
+          "Idempotency-Key must contain between 8 and 200 characters",
+          400,
+          "INVALID_IDEMPOTENCY_KEY",
+        );
+      }
+
+      idempotencyKey = parsedKey.data;
+      requestHash = createRequestHash(data);
+    }
+
+    // Check whether this logical request already exists.
+    if (idempotencyKey) {
+      const existing = await jobRepository.findByIdempotencyKey(
+        idempotencyKey,
+      );
+
+      if (existing) {
+        return this.resolveIdempotentReplay(
+          existing,
+          requestHash,
+        );
+      }
+    }
+
+    let job;
+
+    try {
+      job = await jobRepository.create({
+        name: data.name,
+        payload: data.payload,
+        priority: data.priority,
+        maxRetries: data.maxRetries,
+        timeoutMs: data.timeoutMs,
+        scheduledAt: data.scheduledAt,
+        ...(idempotencyKey && {
+          idempotencyKey,
+          idempotencyRequestHash: requestHash,
+        }),
+      });
+    } catch (error) {
+      // Another concurrent request may have inserted the same key.
+      if (error.code === "P2002" && idempotencyKey) {
+        const existing = await jobRepository.findByIdempotencyKey(
+          idempotencyKey,
+        );
+
+        if (existing) {
+          return this.resolveIdempotentReplay(
+            existing,
+            requestHash,
+          );
+        }
+      }
+
+      throw error;
+    }
+
+    return this.publishNewJob(job);
+  },
+
+  async resolveIdempotentReplay(existing, requestHash) {
+    if (existing.idempotencyRequestHash !== requestHash) {
+      throw new AppError(
+        "This Idempotency-Key was already used with a different request",
+        409,
+        "IDEMPOTENCY_KEY_CONFLICT",
+      );
+    }
+
+    // Recover a job left pending after a previous publishing failure.
+    if (existing.status === "PENDING") {
+      return this.publishNewJob(existing, true);
+    }
+
+    return {
+      ...existing,
+      idempotentReplay: true,
+    };
+  },
+
+  async publishNewJob(job, isReplay = false) {
+    if (isReplay) {
+      const claim = await prisma.job.updateMany({
+        where: {
+          id: job.id,
+          status: "PENDING",
+        },
+        data: {
+          status: "QUEUED",
+          lastError: null,
+        },
+      });
+
+      if (claim.count === 0) {
+        const latest = await jobRepository.findById(job.id);
+
+        return {
+          ...latest,
+          idempotentReplay: true,
+        };
+      }
+    } else {
+      await prisma.job.update({
+        where: { id: job.id },
+        data: { status: "QUEUED" },
+      });
+    }
 
     try {
       await jobQueueService.enqueue(job);
 
+      const latest = await jobRepository.findById(job.id);
+
       return {
-        ...job,
+        ...latest,
         status: "QUEUED",
+        ...(isReplay && { idempotentReplay: true }),
       };
     } catch (error) {
-      // Leave the job recoverable if Redis publishing fails.
       await prisma.job.updateMany({
         where: {
           id: job.id,
@@ -84,35 +190,32 @@ export const jobService = {
   },
 
   async cancelJob(id) {
-  const result = await jobRepository.cancelPendingJob(id);
+    const result = await jobRepository.cancelPendingJob(id);
 
-  if (result.count === 0) {
-    const existingJob = await jobRepository.findById(id);
+    if (result.count === 0) {
+      const existingJob = await jobRepository.findById(id);
 
-    if (!existingJob) {
+      if (!existingJob) {
+        throw new AppError(
+          "Job not found",
+          404,
+          "JOB_NOT_FOUND",
+        );
+      }
+
       throw new AppError(
-        "Job not found",
-        404,
-        "JOB_NOT_FOUND",
+        `Cannot cancel job with status ${existingJob.status}`,
+        409,
+        "JOB_CANNOT_BE_CANCELLED",
       );
     }
 
-    throw new AppError(
-      `Cannot cancel job with status ${existingJob.status}`,
-      409,
-      "JOB_CANNOT_BE_CANCELLED",
-    );
-  }
+    const queueResult = await jobQueueService.cancel(id);
 
-  // If the job is waiting or delayed, remove it from BullMQ.
-  // If it has become active, the processor will see CANCELLED
-  // in PostgreSQL and skip execution.
-  const queueResult = await jobQueueService.cancel(id);
-
-  return {
-    id,
-    status: "CANCELLED",
-    queue: queueResult,
-  };
-},
+    return {
+      id,
+      status: "CANCELLED",
+      queue: queueResult,
+    };
+  },
 };

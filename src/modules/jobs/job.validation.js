@@ -36,3 +36,9 @@ export const listJobsSchema = z.object({
 
   name: z.string().trim().max(100).optional(),
 });
+
+export const idempotencyKeySchema = z
+  .string()
+  .trim()
+  .min(8)
+  .max(200);
