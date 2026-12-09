@@ -24,6 +24,10 @@ const envSchema = z.object({
   WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(50).default(5),
 
   REDIS_PASSWORD: z.string().optional().default(""),
+
+  WORKER_ID: z.string().default(`worker-${process.pid}`),
+WORKER_LEASE_MS: z.coerce.number().int().min(10000).default(60000),
+WORKER_HEARTBEAT_MS: z.coerce.number().int().min(1000).default(15000),
 });
 
 const parsedEnv = envSchema.safeParse(process.env);

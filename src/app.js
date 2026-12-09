@@ -2,7 +2,7 @@ import express from "express";
 import cors from "cors";
 import helmet from "helmet";
 import pinoHttp from "pino-http";
-
+import metricsRouter from "./monitoring/metrics.routes.js";
 import { logger } from "./utils/logger.js";
 import { prisma } from "./config/database.js";
 
@@ -19,7 +19,7 @@ app.use(helmet());
 app.use(cors());
 
 app.use(express.json({ limit: "1mb" }));
-
+app.use("/metrics", metricsRouter);
 app.use(
   pinoHttp({
     logger,

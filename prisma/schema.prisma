@@ -42,10 +42,17 @@ model Job {
   updatedAt              DateTime       @updatedAt
   idempotencyKey         String?        @unique
   idempotencyRequestHash String?
+  lockedAt               DateTime?
+  lockedBy               String?
+  lockToken              String?
+  heartbeatAt            DateTime?
+  leaseExpiresAt         DateTime?
 
   @@index([status, priority])
   @@index([scheduledAt])
   @@index([createdAt])
+  @@index([status, leaseExpiresAt])
+  @@index([lockedBy])
 }
 
 model JobExecution {

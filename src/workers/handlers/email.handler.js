@@ -24,3 +24,19 @@ export async function sendWelcomeEmail(payload) {
     email,
   };
 }
+export async function longRunningTest(payload, { signal } = {}) {
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(resolve, 45000);
+
+    signal?.addEventListener(
+      "abort",
+      () => {
+        clearTimeout(timer);
+        reject(new Error("Handler aborted"));
+      },
+      { once: true },
+    );
+  });
+
+  return { success: true, message: "Long job completed" };
+}

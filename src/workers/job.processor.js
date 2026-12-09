@@ -1,8 +1,17 @@
+import { randomUUID } from "node:crypto";
 
 import { prisma } from "../config/database.js";
+import { env } from "../config/env.js";
 import { logger } from "../utils/logger.js";
 import { jobHandlers } from "./handlers/index.js";
 import { deadLetterQueueService } from "../queues/dead-letter.queue.js";
+import {
+  jobsProcessed,
+  jobExecutionDuration,
+  runningJobs,
+  failedAttempts,
+  deadLetterJobs,
+} from "../monitoring/metrics.js";
 
 export async function processJob(queueJob) {
   const { jobId, payload } = queueJob.data;
@@ -11,9 +20,15 @@ export async function processJob(queueJob) {
     throw new Error("Queue job is missing its database jobId");
   }
 
+  const workerId = env.WORKER_ID || `worker-${process.pid}`;
+  const lockToken = randomUUID();
   const startedAt = new Date();
 
-  // 1. Atomically claim an eligible job.
+  const leaseExpiresAt = new Date(
+    startedAt.getTime() + env.WORKER_LEASE_MS,
+  );
+
+  // 1. Atomically claim the job and establish ownership.
   const claim = await prisma.job.updateMany({
     where: {
       id: jobId,
@@ -24,91 +39,199 @@ export async function processJob(queueJob) {
     data: {
       status: "RUNNING",
       startedAt,
-      attempts: {
-        increment: 1,
-      },
+      attempts: { increment: 1 },
+      lockedAt: startedAt,
+      lockedBy: workerId,
+      lockToken,
+      heartbeatAt: startedAt,
+      leaseExpiresAt,
     },
   });
 
   if (claim.count === 0) {
-    logger.warn({ jobId }, "Job was not eligible for execution");
+    logger.warn({ jobId, workerId }, "Job claim rejected");
     return { skipped: true };
   }
 
-  // 2. Load the claimed job and determine its attempt number.
-  const job = await prisma.job.findUnique({
-    where: { id: jobId },
+  const job = await prisma.job.findFirst({
+    where: {
+      id: jobId,
+      lockToken,
+      status: "RUNNING",
+    },
   });
 
   if (!job) {
-    throw new Error(`Database job not found: ${jobId}`);
+    logger.warn({ jobId, workerId }, "Job ownership could not be verified");
+    return { skipped: true };
   }
 
   const attempt = job.attempts;
   const totalAttempts = job.maxRetries + 1;
   const isFinalAttempt = attempt >= totalAttempts;
 
-  // 3. Create an execution-history record.
   const execution = await prisma.jobExecution.create({
     data: {
       jobId,
       attempt,
       status: "RUNNING",
-      workerId: process.env.WORKER_ID || `worker-${process.pid}`,
+      workerId,
     },
   });
 
+  const executionStartedAt = Date.now();
+  runningJobs.inc();
+  let gaugeIncremented = true;
+
+  const abortController = new AbortController();
+
   let timeout;
+  let heartbeat;
+  let heartbeatInProgress = false;
+  let leaseLost = false;
+
+  let rejectLeaseLost;
+
+  const leaseLostPromise = new Promise((_, reject) => {
+    rejectLeaseLost = reject;
+  });
+
+  // 2. Renew the lease while this worker owns the job.
+  const renewLease = async () => {
+    if (heartbeatInProgress || leaseLost) return;
+
+    heartbeatInProgress = true;
+
+    try {
+      const now = new Date();
+
+      const result = await prisma.job.updateMany({
+        where: {
+          id: jobId,
+          status: "RUNNING",
+          lockedBy: workerId,
+          lockToken,
+          leaseExpiresAt: { gt: now },
+        },
+        data: {
+          heartbeatAt: now,
+          leaseExpiresAt: new Date(
+            now.getTime() + env.WORKER_LEASE_MS,
+          ),
+        },
+      });
+
+      if (result.count === 0) {
+        throw new Error("Worker lease expired or ownership was lost");
+      }
+
+      logger.debug(
+        { jobId, workerId },
+        "Worker lease renewed",
+      );
+    } catch (error) {
+      leaseLost = true;
+      abortController.abort(error);
+
+      rejectLeaseLost(error);
+
+      logger.error(
+        { jobId, workerId, error },
+        "Worker lost job ownership",
+      );
+    } finally {
+      heartbeatInProgress = false;
+    }
+  };
+
+  heartbeat = setInterval(
+    renewLease,
+    env.WORKER_HEARTBEAT_MS,
+  );
 
   try {
-    // 4. Resolve the handler inside try/catch so unknown handlers
-    // also get recorded as failed executions.
+    // 3. Resolve the handler.
     const handler = jobHandlers[queueJob.name];
 
     if (!handler) {
       throw new Error(`No handler registered for: ${queueJob.name}`);
     }
 
-    // 5. Execute the handler with a timeout.
+    // 4. Execute the handler with timeout and lease-loss protection.
     const result = await Promise.race([
-      handler(payload),
+      handler(payload, {
+        signal: abortController.signal,
+      }),
+
       new Promise((_, reject) => {
         timeout = setTimeout(() => {
           reject(new Error("Job execution timed out"));
         }, job.timeoutMs);
       }),
+
+      leaseLostPromise,
     ]);
 
-    // 6. Mark the job and execution as completed.
+    if (leaseLost) {
+      throw new Error("Worker no longer owns this job");
+    }
+
     const finishedAt = new Date();
     const durationMs = finishedAt.getTime() - startedAt.getTime();
 
-    await prisma.$transaction([
-      prisma.job.update({
-        where: { id: jobId },
+    // 5. Only the current owner may complete the job.
+    const completed = await prisma.$transaction(async (tx) => {
+      const update = await tx.job.updateMany({
+        where: {
+          id: jobId,
+          status: "RUNNING",
+          lockedBy: workerId,
+          lockToken,
+        },
         data: {
           status: "COMPLETED",
           completedAt: finishedAt,
           lastError: null,
+          lockedAt: null,
+          lockedBy: null,
+          lockToken: null,
+          heartbeatAt: null,
+          leaseExpiresAt: null,
         },
-      }),
+      });
 
-      prisma.jobExecution.update({
+      if (update.count === 0) {
+        throw new Error("Job ownership lost before completion");
+      }
+
+      await tx.jobExecution.update({
         where: { id: execution.id },
         data: {
           status: "COMPLETED",
           finishedAt,
           durationMs,
         },
-      }),
-    ]);
+      });
+
+      return true;
+    });
+
+    jobsProcessed.inc({
+      job_name: job.name,
+      status: "completed",
+    });
+
+    jobExecutionDuration.observe(
+      { job_name: job.name, status: "completed" },
+      (Date.now() - executionStartedAt) / 1000,
+    );
 
     logger.info(
-      { jobId, attempt, durationMs },
+      { jobId, attempt, durationMs, workerId },
       "Job completed successfully",
     );
 
-    return result;
+    return { completed };
   } catch (error) {
     const finishedAt = new Date();
     const durationMs = finishedAt.getTime() - startedAt.getTime();
@@ -116,69 +239,101 @@ export async function processJob(queueJob) {
     const errorMessage =
       error instanceof Error ? error.message : String(error);
 
-    // 7. Decide whether this is an intermediate or final failure.
-    const nextStatus = isFinalAttempt ? "DEAD_LETTER" : "RETRYING";
+    failedAttempts.inc({
+      job_name: job.name,
+    });
 
-    // 8. Persist the failure and execution history atomically.
-    await prisma.$transaction([
-      prisma.job.update({
+    // 6. Record this execution's failure.
+    // Only update the job itself if this worker still owns it.
+    try {
+      await prisma.$transaction(async (tx) => {
+        const update = await tx.job.updateMany({
+          where: {
+            id: jobId,
+            status: "RUNNING",
+            lockedBy: workerId,
+            lockToken,
+          },
+          data: {
+            status: isFinalAttempt ? "DEAD_LETTER" : "RETRYING",
+            lastError: errorMessage,
+            lockedAt: null,
+            lockedBy: null,
+            lockToken: null,
+            heartbeatAt: null,
+            leaseExpiresAt: null,
+          },
+        });
+
+        await tx.jobExecution.update({
+          where: { id: execution.id },
+          data: {
+            status: "FAILED",
+            finishedAt,
+            durationMs,
+            error: errorMessage,
+          },
+        });
+
+        if (update.count === 0) {
+          logger.warn(
+            { jobId, workerId },
+            "Failure recorded, but job ownership had already changed",
+          );
+        }
+
+        return update.count;
+      });
+
+      // Publish to DLQ only if this worker still owned the final failure.
+      const currentJob = await prisma.job.findUnique({
         where: { id: jobId },
-        data: {
-          status: nextStatus,
-          lastError: errorMessage,
-        },
-      }),
+      });
 
-      prisma.jobExecution.update({
-        where: { id: execution.id },
-        data: {
-          status: "FAILED",
-          finishedAt,
-          durationMs,
-          error: errorMessage,
-        },
-      }),
-    ]);
+      if (
+        isFinalAttempt &&
+        currentJob?.status === "DEAD_LETTER" &&
+        currentJob.attempts === attempt
+      ) {
+        await deadLetterQueueService.add(
+          currentJob,
+          new Error(errorMessage),
+          attempt,
+        );
+
+        deadLetterJobs.inc({
+          job_name: job.name,
+        });
+      }
+    } catch (persistenceError) {
+      logger.error(
+        { jobId, error: persistenceError },
+        "Failed to persist execution failure",
+      );
+    }
+
+    jobExecutionDuration.observe(
+      { job_name: job.name, status: "failed" },
+      (Date.now() - executionStartedAt) / 1000,
+    );
 
     logger.error(
       {
         jobId,
         attempt,
         totalAttempts,
-        nextStatus,
+        workerId,
         error: errorMessage,
       },
-      isFinalAttempt
-        ? "Job exhausted all retries"
-        : "Job failed; retry will be attempted",
+      "Job execution failed",
     );
 
-    // 9. Publish final failures to the Dead Letter Queue.
-    if (isFinalAttempt) {
-      try {
-        await deadLetterQueueService.add(
-          job,
-          new Error(errorMessage),
-          attempt,
-        );
-      } catch (dlqError) {
-        // Keep the original job failure intact.
-        // A future reconciliation process can recover missing DLQ entries.
-        logger.error(
-          {
-            jobId,
-            error: dlqError,
-          },
-          "Failed to publish job to Dead Letter Queue",
-        );
-      }
-    }
-
-    // BullMQ needs the error to trigger its configured retry mechanism.
     throw error;
   } finally {
-    if (timeout) {
-      clearTimeout(timeout);
+    if (heartbeat) clearInterval(heartbeat);
+    if (timeout) clearTimeout(timeout);
+    if (gaugeIncremented) {
+      runningJobs.dec();
     }
   }
 }
