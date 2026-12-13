@@ -12,9 +12,7 @@ export const jobService = {
     let requestHash;
 
     if (rawIdempotencyKey !== undefined) {
-      const parsedKey = idempotencyKeySchema.safeParse(
-        rawIdempotencyKey,
-      );
+      const parsedKey = idempotencyKeySchema.safeParse(rawIdempotencyKey);
 
       if (!parsedKey.success) {
         throw new AppError(
@@ -28,54 +26,59 @@ export const jobService = {
       requestHash = createRequestHash(data);
     }
 
-    // Check whether this logical request already exists.
     if (idempotencyKey) {
-      const existing = await jobRepository.findByIdempotencyKey(
-        idempotencyKey,
-      );
+      const existing = await jobRepository.findByIdempotencyKey(idempotencyKey);
 
       if (existing) {
-        return this.resolveIdempotentReplay(
-          existing,
-          requestHash,
-        );
+        return this.resolveIdempotentReplay(existing, requestHash);
       }
     }
 
-    let job;
-
     try {
-      job = await jobRepository.create({
-        name: data.name,
-        payload: data.payload,
-        priority: data.priority,
-        maxRetries: data.maxRetries,
-        timeoutMs: data.timeoutMs,
-        scheduledAt: data.scheduledAt,
-        ...(idempotencyKey && {
-          idempotencyKey,
-          idempotencyRequestHash: requestHash,
-        }),
+      const job = await prisma.$transaction(async (tx) => {
+        const createdJob = await tx.job.create({
+          data: {
+            name: data.name,
+            payload: data.payload,
+            priority: data.priority,
+            maxRetries: data.maxRetries,
+            timeoutMs: data.timeoutMs,
+            scheduledAt: data.scheduledAt,
+            ...(idempotencyKey && {
+              idempotencyKey,
+              idempotencyRequestHash: requestHash,
+            }),
+          },
+        });
+
+        await tx.outboxEvent.create({
+          data: {
+            jobId: createdJob.id,
+            eventType: "JOB_CREATED",
+            payload: {
+              jobId: createdJob.id,
+            },
+          },
+        });
+
+        return createdJob;
       });
+
+      return {
+        ...job,
+        outboxStatus: "PENDING",
+      };
     } catch (error) {
-      // Another concurrent request may have inserted the same key.
       if (error.code === "P2002" && idempotencyKey) {
-        const existing = await jobRepository.findByIdempotencyKey(
-          idempotencyKey,
-        );
+        const existing = await jobRepository.findByIdempotencyKey(idempotencyKey);
 
         if (existing) {
-          return this.resolveIdempotentReplay(
-            existing,
-            requestHash,
-          );
+          return this.resolveIdempotentReplay(existing, requestHash);
         }
       }
 
       throw error;
     }
-
-    return this.publishNewJob(job);
   },
 
   async resolveIdempotentReplay(existing, requestHash) {
@@ -87,73 +90,10 @@ export const jobService = {
       );
     }
 
-    // Recover a job left pending after a previous publishing failure.
-    if (existing.status === "PENDING") {
-      return this.publishNewJob(existing, true);
-    }
-
     return {
       ...existing,
       idempotentReplay: true,
     };
-  },
-
-  async publishNewJob(job, isReplay = false) {
-    if (isReplay) {
-      const claim = await prisma.job.updateMany({
-        where: {
-          id: job.id,
-          status: "PENDING",
-        },
-        data: {
-          status: "QUEUED",
-          lastError: null,
-        },
-      });
-
-      if (claim.count === 0) {
-        const latest = await jobRepository.findById(job.id);
-
-        return {
-          ...latest,
-          idempotentReplay: true,
-        };
-      }
-    } else {
-      await prisma.job.update({
-        where: { id: job.id },
-        data: { status: "QUEUED" },
-      });
-    }
-
-    try {
-      await jobQueueService.enqueue(job);
-
-      const latest = await jobRepository.findById(job.id);
-
-      return {
-        ...latest,
-        status: "QUEUED",
-        ...(isReplay && { idempotentReplay: true }),
-      };
-    } catch (error) {
-      await prisma.job.updateMany({
-        where: {
-          id: job.id,
-          status: "QUEUED",
-        },
-        data: {
-          status: "PENDING",
-          lastError: `Queue publishing failed: ${error.message}`,
-        },
-      });
-
-      throw new AppError(
-        "Job was saved but could not be added to the queue",
-        503,
-        "QUEUE_UNAVAILABLE",
-      );
-    }
   },
 
   async getJob(id) {
@@ -196,11 +136,7 @@ export const jobService = {
       const existingJob = await jobRepository.findById(id);
 
       if (!existingJob) {
-        throw new AppError(
-          "Job not found",
-          404,
-          "JOB_NOT_FOUND",
-        );
+        throw new AppError("Job not found", 404, "JOB_NOT_FOUND");
       }
 
       throw new AppError(
@@ -219,4 +155,3 @@ export const jobService = {
     };
   },
 };
- 

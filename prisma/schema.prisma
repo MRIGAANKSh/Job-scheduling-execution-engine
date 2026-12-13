@@ -24,6 +24,12 @@ enum ExecutionStatus {
   FAILED
 }
 
+enum OutboxStatus {
+  PENDING
+  PROCESSING
+  PUBLISHED
+}
+
 model Job {
   id                     String         @id @default(uuid())
   name                   String
@@ -48,11 +54,41 @@ model Job {
   heartbeatAt            DateTime?
   leaseExpiresAt         DateTime?
 
+  outboxEvents OutboxEvent[]
+
   @@index([status, priority])
   @@index([scheduledAt])
   @@index([createdAt])
   @@index([status, leaseExpiresAt])
   @@index([lockedBy])
+}
+
+model OutboxEvent {
+  id    String @id @default(uuid())
+  jobId String
+  job   Job    @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  eventType String
+  payload   Json
+
+  status      OutboxStatus @default(PENDING)
+  attempts    Int          @default(0)
+  availableAt DateTime     @default(now())
+
+  lockedAt  DateTime?
+  lockedBy  String?
+  lockToken String?
+
+  publishedAt DateTime?
+  lastError   String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([jobId, eventType])
+  @@index([status, availableAt])
+  @@index([lockedAt])
+  @@index([jobId])
 }
 
 model JobExecution {
