@@ -1,8 +1,14 @@
+
 import { jobService } from "./job.service.js";
 
 export const jobController = {
   async createJob(req, res) {
-    const job = await jobService.createJob(req.validated.body);
+    const idempotencyKey = req.get("Idempotency-Key");
+
+    const job = await jobService.createJob(
+      req.validated.body,
+      idempotencyKey,
+    );
 
     res.status(201).json({
       success: true,

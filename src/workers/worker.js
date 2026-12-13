@@ -12,7 +12,11 @@ import {
 } from "../config/redis.js";
 
 import { logger } from "../utils/logger.js";
-import { JOB_QUEUE_NAME } from "../queues/job.queue.js";
+import {
+  JOB_QUEUE_NAME,
+  closeJobQueue,
+} from "../queues/job.queue.js";
+import { startOutboxDispatcher } from "../modules/outbox/outbox.dispatcher.js";
 import { processJob } from "./job.processor.js";
 import { env } from "../config/env.js";
 import { register } from "../monitoring/metrics.js";
@@ -22,6 +26,8 @@ const workerId = env.WORKER_ID || `worker-${process.pid}`;
 let worker;
 let metricsServer;
 let shuttingDown = false;
+let dispatcherAbortController;
+let dispatcherPromise;
 
 async function startWorker() {
   try {
@@ -87,6 +93,24 @@ async function startWorker() {
 
     await worker.waitUntilReady();
 
+    dispatcherAbortController = new AbortController();
+
+    dispatcherPromise = startOutboxDispatcher({
+      signal: dispatcherAbortController.signal,
+    }).catch((error) => {
+      logger.fatal(
+        { error, workerId },
+        "Outbox dispatcher stopped unexpectedly",
+      );
+
+      process.exitCode = 1;
+    });
+
+    logger.info(
+      { workerId },
+      "Outbox dispatcher started successfully",
+    );
+
     logger.info(
       { workerId, concurrency: env.WORKER_CONCURRENCY, metricsPort: 9464 },
       "Background worker started successfully",
@@ -105,13 +129,30 @@ async function shutdown(signal) {
   logger.info({ signal, workerId }, "Worker shutdown initiated");
 
   try {
+    // Stop accepting new outbox events.
+    if (dispatcherAbortController) {
+      dispatcherAbortController.abort();
+    }
+
+    // Wait for the dispatcher to finish its current batch.
+    if (dispatcherPromise) {
+      await dispatcherPromise;
+    }
+
+    // Gracefully close the BullMQ worker.
     if (worker) {
       await worker.close();
     }
 
+    // Close metrics HTTP server.
     if (metricsServer) {
-      await new Promise((resolve) => metricsServer.close(resolve));
+      await new Promise((resolve) =>
+        metricsServer.close(resolve),
+      );
     }
+
+    // Close the BullMQ producer queue.
+    await closeJobQueue();
 
     await disconnectRedis();
     await disconnectDatabase();
